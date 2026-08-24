@@ -7,7 +7,7 @@ candidate can reach any calibration solver.
 from __future__ import annotations
 from typing import Any
 import numpy as np
-from .charuco_board_generator import BOARD_SPECS, require_charuco
+from .charuco_board_generator import BOARD_SPECS, require_charuco, charuco_board_factory
 
 MIN_COMMON_IDS = 12
 
@@ -18,7 +18,13 @@ def detect(gray: np.ndarray, *, kind: str = "stereo") -> tuple[np.ndarray, np.nd
     spec = BOARD_SPECS[kind]
     aruco = require_charuco(cv2)
     dictionary = aruco.getPredefinedDictionary(getattr(aruco, spec["dictionary"]))
-    board = aruco.CharucoBoard((spec["squares_x"], spec["squares_y"]), spec["square_length_mm"], spec["marker_length_mm"], dictionary)
+    board = charuco_board_factory(
+        aruco,
+        (spec["squares_x"], spec["squares_y"]),
+        float(spec["square_length_mm"]),
+        float(spec["marker_length_mm"]),
+        dictionary,
+    )
     marker_corners, marker_ids, _ = aruco.detectMarkers(gray, dictionary)
     if marker_ids is None:
         raise ValueError("charuco_markers_not_found")

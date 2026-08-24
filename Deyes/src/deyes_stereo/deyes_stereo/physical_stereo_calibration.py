@@ -23,6 +23,7 @@ import numpy as np
 import yaml
 
 from .charuco_stereo import detect as find_charuco_corners, intersect as intersect_charuco_ids
+from .charuco_stereo import BOARD_SPECS as CHARUCO_BOARD_SPECS
 
 try:  # Supports `ros2 run` and direct operator diagnostics alike.
     from .stereo_calibration_contract import (
@@ -195,6 +196,15 @@ class TopicCapture:
         self.board_inner_corners = normalize_board_inner_corners((args.board_cols, args.board_rows))
         if self.board_inner_corners is None:
             raise ValueError("board_inner_corners_must_be_explicit_integers_at_least_4x4")
+        self.source = getattr(args, 'source', 'physical_checkerboard')
+        self.squares_x = int(getattr(args, 'squares_x', 8))
+        self.squares_y = int(getattr(args, 'squares_y', 6))
+        self.marker_size_m = float(getattr(args, 'marker_size_m', 0.022))
+        if self.source == "physical_charuco":
+            # ChArUco corner count = (squares_x-1) x (squares_y-1)
+            charuco_inner = (self.squares_x - 1, self.squares_y - 1)
+            if normalize_board_inner_corners(charuco_inner) is None:
+                raise ValueError("charuco_squares_must_be_at_least_5x4")
         self.rclpy = rclpy
         self.node: Node = rclpy.create_node("physical_stereo_calibration_capture")
         self.left_queue: Deque[Any] = deque(maxlen=8)
@@ -252,6 +262,18 @@ class TopicCapture:
         if left_corners is None or right_corners is None:
             self.rejects["checkerboard_not_found"] += 1
             return
+        if self.source == "physical_charuco":
+            # Re-detect ChArUco on the same images to get ID-aligned corners;
+            # the chessboard inner corners from above are unused for charuco.
+            try:
+                left_corners, left_ids = find_charuco_corners(left_gray, kind="stereo")
+                right_corners, right_ids = find_charuco_corners(right_gray, kind="stereo")
+                left_corners, right_corners, common_ids = intersect_charuco_ids(
+                    left_corners, left_ids, right_corners, right_ids
+                )
+            except ValueError as error:
+                self.rejects[str(error)] += 1
+                return
         descriptor = board_descriptor(left_corners)
         if is_duplicate_pose(descriptor, self.descriptors):
             self.rejects["duplicate_pose"] += 1
@@ -271,6 +293,7 @@ class TopicCapture:
             "pair_skew_ms": skew_ms, "left_blur_score": left_blur, "right_blur_score": right_blur,
             "left_board_centre_px": [float(centre[0]), float(centre[1])],
             "board_inner_corners": list(self.board_inner_corners),
+            "common_charuco_ids": int(len(common_ids)) if self.source == "physical_charuco" else None,
         })
         self.node.get_logger().info(
             f"accepted {len(self.samples)}/{self.args.samples}; skew_ms={skew_ms:.3f}; coverage={len(self.cells)}/9"
@@ -280,7 +303,10 @@ class TopicCapture:
 
     def manifest(self) -> dict[str, Any]:
         return {
-            "schema_version": 2, "source": "ros_topics", "board_inner_corners": list(self.board_inner_corners),
+            "schema_version": 2, "source": "ros_topics",
+            "capture_source": self.source,
+            "board_inner_corners": list(self.board_inner_corners),
+            "squares_x": self.squares_x, "squares_y": self.squares_y, "marker_size_m": self.marker_size_m,
             "square_size_m": self.args.square_size_m, "resolution": list(CALIBRATION_SIZE),
             "left_topic": self.args.left_topic, "right_topic": self.args.right_topic,
             "max_pair_skew_ms": MAX_PAIR_SKEW_MS, "min_blur_score": self.args.min_blur_score,
@@ -344,6 +370,113 @@ def load_observations(
     return left_points, right_points
 
 
+def build_charuco_board(squares_x: int, squares_y: int, square_length_m: float, marker_length_m: float):
+    """Construct a cv2.aruco.CharucoBoard; matches charuco_board_generator defaults."""
+    import cv2
+    aruco = require_charuco(cv2)
+    spec = CHARUCO_BOARD_SPECS.get("stereo")
+    if spec is None:
+        raise ValueError("charuco_stereo_board_spec_missing")
+    dictionary = aruco.getPredefinedDictionary(getattr(aruco, spec["dictionary"]))
+    # Use metres (not mm); square_length_m is 0.030 by default.
+    squares = int(squares_x)
+    rows = int(squares_y)
+    if hasattr(aruco, "CharucoBoard"):
+        board = aruco.CharucoBoard((squares, rows), float(square_length_m), float(marker_length_m), dictionary)
+    else:
+        # OpenCV 4.2-4.6 factory takes individual arguments, not a tuple.
+        board = aruco.CharucoBoard_create(squares, rows, float(square_length_m), float(marker_length_m), dictionary)
+    return board, dictionary
+
+
+def _charuco_obj_points_for_ids(board, ids: np.ndarray) -> np.ndarray:
+    """Return the 3D object points on the board that correspond to the given ChArUco ids.
+
+    Works with both OpenCV 4.2 (chessboardCorners) and 4.6+ (matchImagePoints).
+    """
+    ids_flat = np.asarray(ids).reshape(-1).astype(int)
+    if hasattr(board, "chessboardCorners"):
+        all_pts = np.asarray(board.chessboardCorners).reshape(-1, 3)  # (N, 3) for all ids in order
+    else:  # pragma: no cover - fallback path
+        all_pts = np.asarray(board.objPoints).reshape(-1, 3)
+    if all_pts.shape[0] != ids_flat.size:
+        # Some OpenCV builds include ids parallel to corners; fall back to board.matchImagePoints
+        if hasattr(board, "matchImagePoints"):
+            obj, _ = board.matchImagePoints(
+                np.zeros((ids_flat.size, 1, 2), dtype=np.float32), ids_flat.reshape(-1, 1)
+            )
+            return np.asarray(obj).reshape(-1, 3).astype(np.float32)
+        raise ValueError("charuco_board_obj_points_size_mismatch")
+    return all_pts.astype(np.float32)
+
+
+def load_charuco_observations(
+    session_dir: Path, manifest: dict[str, Any], squares_x: int, squares_y: int,
+    square_length_m: float, marker_length_m: float,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
+    """Re-detect ChArUco on every captured frame; return (obj_pts, left_pts, right_pts) per frame.
+
+    Each element is a per-frame list; object_points are sliced from board.chessboardCorners
+    using the common ChArUco ids so the stereoCalibrate contract receives matched 3D-2D sets.
+    """
+    board, _dictionary = build_charuco_board(squares_x, squares_y, square_length_m, marker_length_m)
+    obj_list: list[np.ndarray] = []
+    left_list: list[np.ndarray] = []
+    right_list: list[np.ndarray] = []
+    for sample in manifest["samples"]:
+        if float(sample.get("pair_skew_ms", 0.0)) > MAX_PAIR_SKEW_MS:
+            continue
+        left_gray = cv2.imread(str(session_dir / sample["left"]), cv2.IMREAD_GRAYSCALE)
+        right_gray = cv2.imread(str(session_dir / sample["right"]), cv2.IMREAD_GRAYSCALE)
+        if left_gray is None or right_gray is None:
+            continue
+        try:
+            left_corners, left_ids = find_charuco_corners(left_gray, kind="stereo")
+            right_corners, right_ids = find_charuco_corners(right_gray, kind="stereo")
+            left_corners, right_corners, common_ids = intersect_charuco_ids(
+                left_corners, left_ids, right_corners, right_ids
+            )
+        except ValueError:
+            continue
+        try:
+            obj_pts = _charuco_obj_points_for_ids(board, common_ids)
+        except (ValueError, cv2.error):
+            continue
+        if obj_pts is None or len(obj_pts) < 4:
+            continue
+        obj_list.append(obj_pts.astype(np.float32))
+        left_list.append(left_corners.reshape(-1, 2).astype(np.float32))
+        right_list.append(right_corners.reshape(-1, 2).astype(np.float32))
+    return obj_list, left_list, right_list
+
+
+def solve_stereo_charuco(
+    obj_pts: Sequence[np.ndarray], left_points: Sequence[np.ndarray], right_points: Sequence[np.ndarray],
+) -> dict[str, Any]:
+    """Run OpenCV stereoCalibrate against ChArUco-matched 3D-2D sets.
+
+    Mirrors solve_stereo's structure: per-frame calibrateCamera (intrinsics) then stereoCalibrate.
+    """
+    size = CALIBRATION_SIZE
+    calibration_flags = cv2.CALIB_RATIONAL_MODEL
+    _, k1, d1, _, _ = cv2.calibrateCamera(list(obj_pts), list(left_points), size, None, None, flags=calibration_flags)
+    _, k2, d2, _, _ = cv2.calibrateCamera(list(obj_pts), list(right_points), size, None, None, flags=calibration_flags)
+    rms, k1, d1, k2, d2, r, t, _, _ = cv2.stereoCalibrate(
+        list(obj_pts), list(left_points), list(right_points), k1, d1, k2, d2, size,
+        criteria=(cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-7),
+        flags=calibration_flags | cv2.CALIB_FIX_INTRINSIC,
+    )
+    r1, r2, p1, p2, q, _, _ = cv2.stereoRectify(k1, d1, k2, d2, size, r, t, flags=cv2.CALIB_ZERO_DISPARITY, alpha=0)
+    epipolar = rectified_epipolar_errors(left_points, right_points, k1, d1, k2, d2, r1, p1, r2, p2)
+    return {
+        "K1": k1, "D1": d1, "K2": k2, "D2": d2, "R": r, "T": t,
+        "R1": r1, "R2": r2, "P1": p1, "P2": p2, "Q": q,
+        "reproj_rms_px": float(rms),
+        "epipolar_p95_px": float(np.percentile(epipolar, 95)),
+        "epipolar_samples": int(epipolar.size),
+    }
+
+
 def markdown_report(report: dict[str, Any]) -> str:
     gate = report["validation"]
     reasons = gate["reasons"] or ["all_validation_gates_passed"]
@@ -379,14 +512,28 @@ def command_compute(args: argparse.Namespace) -> int:
     )
     if preflight:
         raise ValueError(", ".join(preflight))
-    left_points, right_points = load_observations(session_dir, manifest, board_inner_corners)
-    if not MIN_SAMPLES <= len(left_points) <= MAX_SAMPLES:
-        raise ValueError("rechecked_valid_samples_not_in_40_to_60")
-    solved = solve_stereo(left_points, right_points, square_size_m, board_inner_corners)
+    capture_source = manifest.get("capture_source", "physical_checkerboard")
+    if capture_source == "physical_charuco":
+        squares_x = int(manifest.get("squares_x", 8))
+        squares_y = int(manifest.get("squares_y", 6))
+        marker_size_m = float(manifest.get("marker_size_m", 0.022))
+        obj_pts, left_points, right_points = load_charuco_observations(
+            session_dir, manifest, squares_x, squares_y, square_size_m, marker_size_m,
+        )
+        if not MIN_SAMPLES <= len(left_points) <= MAX_SAMPLES:
+            raise ValueError("rechecked_valid_samples_not_in_40_to_60")
+        solved = solve_stereo_charuco(obj_pts, left_points, right_points)
+        source_for_report = "physical_charuco"
+    else:
+        left_points, right_points = load_observations(session_dir, manifest, board_inner_corners)
+        if not MIN_SAMPLES <= len(left_points) <= MAX_SAMPLES:
+            raise ValueError("rechecked_valid_samples_not_in_40_to_60")
+        solved = solve_stereo(left_points, right_points, square_size_m, board_inner_corners)
+        source_for_report = "physical_checkerboard"
     cells = {tuple(cell) for cell in manifest.get("coverage_cells", [])}
     gate = validation_gate(
         sample_count=len(left_points), resolution=manifest["resolution"], reproj_rms_px=solved["reproj_rms_px"],
-        epipolar_p95_px=solved["epipolar_p95_px"], source="physical_checkerboard",
+        epipolar_p95_px=solved["epipolar_p95_px"], source=source_for_report,
         left_right_confirmed=args.confirm_left_right, baseline_sign_confirmed=args.confirm_baseline_sign,
         scale_confirmed=args.confirm_scale, coverage_complete=coverage_complete(cells),
         board_inner_corners=board_inner_corners, square_size_m=square_size_m,
@@ -397,14 +544,14 @@ def command_compute(args: argparse.Namespace) -> int:
         "calibration_id": calibration_id, "robot_id": args.robot_id, "camera_pair_id": args.camera_pair_id,
         "img_size": list(CALIBRATION_SIZE), "board_inner_corners": list(board_inner_corners),
         "square_size_m": square_size_m, "reproj_rms_px": solved["reproj_rms_px"],
-        "epipolar_p95_px": solved["epipolar_p95_px"], "date": timestamp, "source": "physical_checkerboard",
+        "epipolar_p95_px": solved["epipolar_p95_px"], "date": timestamp, "source": source_for_report,
         "validated": gate.validated, "validation_reasons": list(gate.reasons),
         "operator_confirmations": {"left_right": args.confirm_left_right, "baseline_sign": args.confirm_baseline_sign, "scale": args.confirm_scale},
         "capture_manifest": str(session_dir / MANIFEST_NAME),
     }
     candidate.update({key: matrix_list(solved[key]) for key in ("K1", "D1", "K2", "D2", "R", "T", "P1", "P2", "Q")})
     report = {
-        "calibration_id": calibration_id, "source": "physical_checkerboard", "resolution": list(CALIBRATION_SIZE),
+        "calibration_id": calibration_id, "source": source_for_report, "resolution": list(CALIBRATION_SIZE),
         "board_inner_corners": list(board_inner_corners), "square_size_m": square_size_m,
         "valid_sample_count": len(left_points), "captured_sample_count": len(manifest["samples"]),
         "reproj_rms_px": solved["reproj_rms_px"], "epipolar_p95_px": solved["epipolar_p95_px"],
@@ -432,6 +579,10 @@ def parser() -> argparse.ArgumentParser:
     capture.add_argument("--square-size-m", required=True, type=float, help="caliper-measured square edge in metres")
     capture.add_argument("--board-cols", type=int, default=DEFAULT_BOARD_INNER_CORNERS[0], help="physical checkerboard inner-corner columns (official board: 9)")
     capture.add_argument("--board-rows", type=int, default=DEFAULT_BOARD_INNER_CORNERS[1], help="physical checkerboard inner-corner rows (official board: 6)")
+    capture.add_argument("--source", choices=["physical_checkerboard", "physical_charuco"], default="physical_checkerboard", help="physical board family: 9x6 inner-corners checkerboard or 8x6 squares ChArUco")
+    capture.add_argument("--squares-x", type=int, default=8, help="ChArUco only: squares along X (8 by default)")
+    capture.add_argument("--squares-y", type=int, default=6, help="ChArUco only: squares along Y (6 by default)")
+    capture.add_argument("--marker-size-m", type=float, default=0.022, help="ChArUco only: marker edge length in metres (22mm by default)")
     capture.add_argument("--samples", type=int, default=50, help="accepted samples; 40..60")
     capture.add_argument("--width", type=int, default=640)
     capture.add_argument("--height", type=int, default=360)
@@ -443,7 +594,7 @@ def parser() -> argparse.ArgumentParser:
     compute.add_argument("--robot-id", required=True)
     compute.add_argument("--camera-pair-id", required=True)
     compute.add_argument("--square-size-m", required=True, type=float, help="must exactly match the capture manifest")
-    compute.add_argument("--board-cols", type=int, default=DEFAULT_BOARD_INNER_CORNERS[0], help="must match the capture manifest (official board: 9)")
+    compute.add_argument("--board-cols", type=int, default=DEFAULT_BOARD_INNER_CORNERS[0], help="must match the capture manifest (official board: 9); charuco uses (squares_x-1, squares_y-1)")
     compute.add_argument("--board-rows", type=int, default=DEFAULT_BOARD_INNER_CORNERS[1], help="must match the capture manifest (official board: 6)")
     compute.add_argument("--confirm-left-right", action="store_true")
     compute.add_argument("--confirm-baseline-sign", action="store_true")
