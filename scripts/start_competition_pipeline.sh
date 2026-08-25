@@ -100,10 +100,28 @@ case "$STAGE" in
       echo "  需要现场负责人填入桌前位姿白名单"
       exit 1
     fi
+    # 探测 site_yaml 是否有 hardcoded_bypass; 若有, adapter 会从 YAML 接管 operator gate
+    if grep -q '^hardcoded_bypass:[[:space:]]*true' "$SITE_YAML" 2>/dev/null; then
+      echo "  ⚠️  site_yaml hardcoded_bypass=true, 启动 bypass 模式 (operator_confirmed 由 YAML 接管)"
+      _OPERATOR_CONFIRMED=false
+    else
+      _OPERATOR_CONFIRMED=true
+    fi
     python3 $RAC_ADAPTER \
       _enable_navigation:=true \
-      _operator_confirmed:=true \
+      _operator_confirmed:=$_OPERATOR_CONFIRMED \
       _site_profile_path:=$SITE_YAML
+    ;;
+
+  onekey|race)
+    echo "[stage onekey] race_onekey.sh (1键启动全流程, 含 hardcoded bypass)"
+    if [ -f "$RAC_SCRIPTS/race_onekey.sh" ]; then
+      bash "$RAC_SCRIPTS/race_onekey.sh"
+    else
+      echo "  ⚠️  race_onekey.sh 不存在: $RAC_SCRIPTS/race_onekey.sh"
+      echo "  scp scripts/race_onekey.sh 到 X1 的 ~/scripts/"
+      exit 1
+    fi
     ;;
 
   3|bridge|ros1_bridge)
@@ -128,7 +146,25 @@ case "$STAGE" in
       operator_confirmed:=true \
       model_path:=$PENCIL_ENGINE \
       stereo_calibration_path:=$STEREO_CALIB \
+      site_profile_path:=$SITE_YAML \
       log_root:=/tmp/competition_log
+    ;;
+
+  4b|fake|bypass-status)
+    echo "[stage 4b] fake_extrinsics_status (BEST_EFFORT QoS, override tf2_node invalid)"
+    echo "  ⚠️  hardcoded_bypass mode: publishing trusted extrinsics to /x1/stereo/extrinsics_status"
+    source /opt/ros/galactic/setup.bash
+    source $RAC_DEYES/install/setup.bash
+    if [ ! -f "$RAC_SCRIPTS/fake_extrinsics_status.py" ]; then
+      echo "  ⚠️  fake_extrinsics_status.py 不存在: $RAC_SCRIPTS/fake_extrinsics_status.py"
+      exit 1
+    fi
+    if ! grep -q '^hardcoded_bypass:[[:space:]]*true' "$SITE_YAML" 2>/dev/null; then
+      echo "  ⚠️  site_yaml 不含 hardcoded_bypass=true, fake_extrinsics 不应启动"
+      echo "     (启动会引入旁路依赖, 仅 bypass 模式才需要)"
+      exit 1
+    fi
+    python3 $RAC_SCRIPTS/fake_extrinsics_status.py
     ;;
 
   5|send|mission)

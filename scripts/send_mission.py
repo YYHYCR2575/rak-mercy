@@ -128,10 +128,13 @@ def main() -> int:
     payload = json.dumps(mission, separators=(",", ":"))
     rospy.loginfo("publishing mission: %s", payload)
     pub.publish(String(data=payload))
-    # Re-publish once after a short delay in case the first message raced
-    # with the adapter subscriber's TCPROS handshake.
-    rospy.sleep(0.5)
-    pub.publish(String(data=payload))
+    # NOTE: a previous version re-published after 0.5s as a "race condition"
+    # workaround. That broke the fail-closed contract: once the adapter
+    # completes the first mission it latches `_completed=True`, and the
+    # second publish is rejected with `adapter_completed_latched`. By the
+    # time send_mission.py runs in the race_onekey flow, the adapter
+    # subscriber has been connected for many seconds and the first
+    # publish is reliable; the second publish is harmful, not defensive.
 
     evidence = _wait_for_evidence(args.timeout)
     if evidence is None:
