@@ -121,41 +121,27 @@ wait_for "move_base topic visible" \
 wait_for "amcl /global_localization service registered" \
     "source_ros1 2>/dev/null; rosservice list 2>/dev/null | grep -q /global_localization" 60
 
-# 触发 amcl 全局定位 + initial pose (base_link→map)
+# 触发 amcl 全局定位（让粒子撒满整张地图,然后靠雷达扫描匹配收敛）
 ( source_ros1 && \
   rosparam set /amcl/set_initial_pose true && \
-  rosservice call /global_localization '{}' && \
-  sleep 1 && \
-  rosrun tf2_ros static_transform_publisher 0.030306 -0.033085 0 0 0 -0.00600194 map base_link 1 ) \
-    > "$LOG_DIR/global_loc.log" 2>&1 &
+  rosservice call /global_localization '{}' ) \
+    > "$LOG_DIR/global_loc.log" 2>&1
 
-# 等 AMCL 收敛：连续 5 秒 /amcl_pose 位姿稳定（位置漂移 <2cm）才认为 ok
+# 用 Python 节点监控粒子云收敛 + /amcl_pose 稳定性
+# 等到收敛后再继续,否则误差会扩展到整个导航路径
 echo ""
-echo "  waiting for amcl convergence (5s stable pose)..."
-LAST_POSE=""
-STABLE_COUNT=0
-AMCL_OK=0
-for i in $(seq 1 60); do
-    POSE=$( (source_ros1; rostopic echo -n 1 /amcl_pose 2>/dev/null) | head -n 5 | tr '\n' ' ' )
-    if [ -z "$POSE" ]; then
-        sleep 1; continue
-    fi
-    if [ "$POSE" = "$LAST_POSE" ]; then
-        STABLE_COUNT=$((STABLE_COUNT+1))
-    else
-        STABLE_COUNT=0
-        LAST_POSE="$POSE"
-    fi
-    if [ "$STABLE_COUNT" -ge 5 ]; then
-        echo "  ✓ amcl converged at: $(echo $POSE | head -c 120)..."
-        AMCL_OK=1
-        break
-    fi
-    sleep 1
-done
-if [ "$AMCL_OK" -ne 1 ]; then
-    echo "  ✗ amcl 未收敛（仅等待 60s）; continuing anyway，但 请请请确认机器人实际位置"
-fi
+echo "  waiting for AMCL convergence (粒子云聚拢 + 位姿稳定)..."
+( source_ros1 && \
+  python3 "$RAC_SCRIPTS/amcl_auto_localize.py" ) > "$LOG_DIR/amcl_auto.log" 2>&1 &
+AMCL_LOC_PID=$!
+echo "  amcl_auto_localize PID=$AMCL_LOC_PID"
+
+wait_for "AMCL converged (look for 'AMCL converged' in amcl_auto.log)" \
+    "grep -q 'AMCL converged' '$LOG_DIR/amcl_auto.log'" 70 || {
+        echo "  ✗ AMCL 未收敛,继续但请确认机器人位置"
+        echo "    last 20 lines of amcl_auto.log:"
+        tail -n 20 "$LOG_DIR/amcl_auto.log" 2>/dev/null
+    }
 
 # ============================================================
 # Step 3: T2 adapter (bypass mode)
