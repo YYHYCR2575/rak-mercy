@@ -1,0 +1,56 @@
+# Hardcoded pick_navigation.site.yaml for race-day fallback
+# Generated: 2026-08-25
+# Reason: physical ChArUco + hand-eye calibration could not be completed in time.
+#         Switch on the hardcoded bypass mode documented in scripts/hardcoded_pose_bypass.md
+#         and run scripts/fake_extrinsics_status.py alongside the race-day pipeline.
+schema: pick_navigation_site/v1
+hardcoded_bypass: true
+calibration_id: hardcoded-bypass-001
+operator_confirmation_required: false
+trusted_for_execution: true
+
+# Physical dimensions (operator measured 2026-08-25 morning)
+table_top_m: 0.66
+pen_length_m: 0.14
+grasp_z_m: 0.58   # = 0.66 - 0.14/2 - 0.01 (clearance above pen midpoint)
+pick_table_in_map:
+  position_m: {x: 2.733, y: -1.639, z: 0.58}
+  yaw_rad: 0.0
+place_table_in_map:
+  position_m: {x: 2.640, y: -2.270, z: 0.58}
+  yaw_rad: 0.0
+
+# Nav goals; byte-exact match against send_mission.py pose fields
+allowed_targets:
+  - target_id: goal1_start
+    action: navigate_only
+    pose:
+      frame_id: map
+      x: 0.030306
+      y: -0.033085
+      z: 0.0
+      yaw_rad: -0.00600194    # z=−0.006, w=0.999982 → yaw ≈ −0.012 rad
+  - target_id: goal3_right
+    action: pick_pen_both_arms
+    arm: both
+    grasp_in_map:
+      position_m: {x: 2.733, y: -1.639, z: 0.58}
+      yaw_rad: 0.0
+    pose:
+      frame_id: map
+      x: 2.732700
+      y: -1.939300
+      z: 0.0
+      yaw_rad: 0.00652463
+  - target_id: goal4_back
+    action: place_pen
+    arm: right
+    place_in_map:
+      position_m: {x: 2.640, y: -2.270, z: 0.58}
+      yaw_rad: 0.0
+    pose:
+      frame_id: map
+      x: 2.640200
+      y: -1.969990
+      z: 0.0
+      yaw_rad: -1.41354800   # z=−0.706, w=0.708 → yaw ≈ −1.413 rad

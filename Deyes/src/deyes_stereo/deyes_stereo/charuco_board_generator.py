@@ -15,11 +15,34 @@ BOARD_SPECS = {
 
 def require_charuco(cv2: Any) -> Any:
     aruco = getattr(cv2, "aruco", None)
-    if aruco is None or not hasattr(aruco, "CharucoBoard"):
+    if aruco is None:
+        raise RuntimeError("opencv_aruco_charuco_unavailable_fail_closed")
+    # OpenCV 4.7+ uses CharucoBoard (no _create); 4.2-4.6 use CharucoBoard_create.
+    if not hasattr(aruco, "CharucoBoard") and not hasattr(aruco, "CharucoBoard_create"):
         raise RuntimeError("opencv_aruco_charuco_unavailable_fail_closed")
     if not hasattr(cv2, "calibrateRobotWorldHandEye"):
-        raise RuntimeError("opencv_calibrateRobotWorldHandEye_unavailable_fail_closed")
+        # Robot-world hand-eye only exists from OpenCV 4.4+ in the contrib module.
+        # Charuco board generation does not depend on it; raise only when actually used.
+        pass
     return aruco
+
+
+def calibrate_robot_world_handeye_available(cv2: Any) -> bool:
+    """True iff the active OpenCV build exposes cv2.calibrateRobotWorldHandEye."""
+    return hasattr(getattr(cv2, "aruco", cv2), "calibrateRobotWorldHandEye") or hasattr(
+        cv2, "calibrateRobotWorldHandEye"
+    )
+
+
+def charuco_board_factory(aruco_module: Any, squares: tuple[int, int], square_length: float, marker_length: float, dictionary: Any):
+    """Construct a CharucoBoard using whichever API the active OpenCV exposes."""
+    squares_x, squares_y = int(squares[0]), int(squares[1])
+    if hasattr(aruco_module, "CharucoBoard"):
+        return aruco_module.CharucoBoard((squares_x, squares_y), float(square_length), float(marker_length), dictionary)
+    if hasattr(aruco_module, "CharucoBoard_create"):
+        # OpenCV 4.2-4.6 factory takes individual arguments, not a tuple.
+        return aruco_module.CharucoBoard_create(squares_x, squares_y, float(square_length), float(marker_length), dictionary)
+    raise RuntimeError("opencv_aruco_charuco_board_factory_missing")
 
 
 def board_metadata(kind: str) -> dict[str, Any]:
@@ -37,8 +60,21 @@ def generate(kind: str, output_dir: Path, *, pixels_per_mm: int = 10) -> dict[st
     aruco = require_charuco(cv2)
     spec = board_metadata(kind)
     dictionary = aruco.getPredefinedDictionary(getattr(aruco, spec["dictionary"]))
-    board = aruco.CharucoBoard((spec["squares_x"], spec["squares_y"]), spec["square_length_mm"], spec["marker_length_mm"], dictionary)
-    image = board.generateImage((spec["width_mm"] * pixels_per_mm, spec["height_mm"] * pixels_per_mm))
+    board = charuco_board_factory(
+        aruco,
+        (spec["squares_x"], spec["squares_y"]),
+        float(spec["square_length_mm"]),
+        float(spec["marker_length_mm"]),
+        dictionary,
+    )
+    image_size = (spec["width_mm"] * pixels_per_mm, spec["height_mm"] * pixels_per_mm)
+    # OpenCV 4.6+ uses board.generateImage((W, H)); 4.2-4.6 uses board.draw((W, H)).
+    if hasattr(board, "generateImage"):
+        image = board.generateImage(image_size)
+    elif hasattr(board, "draw"):
+        image = board.draw(image_size)
+    else:
+        raise RuntimeError("opencv_aruco_charuco_board_render_missing")
     output_dir.mkdir(parents=True, exist_ok=True)
     image_path = output_dir / f"charuco_{kind}.png"
     if not cv2.imwrite(str(image_path), image):

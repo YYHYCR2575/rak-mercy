@@ -9,7 +9,7 @@ from itertools import combinations
 import math
 from typing import Any
 import numpy as np
-from .charuco_board_generator import require_charuco
+from .charuco_board_generator import require_charuco, calibrate_robot_world_handeye_available, charuco_board_factory
 
 MIN_SAMPLES, MAX_SAMPLES = 12, 16
 
@@ -58,6 +58,10 @@ def validate_session(payload: dict[str, Any]) -> HandeyeGate:
 def solve_robot_world_handeye(samples: list[dict[str, Any]], *, robot_id: str, camera_pair_id: str, stereo_calibration_id: str) -> dict[str, Any]:
     import cv2
     require_charuco(cv2)
+    if not calibrate_robot_world_handeye_available(cv2):
+        raise RuntimeError(
+            "calibrateRobotWorldHandEye_unavailable_install_opencv_contrib_python_4_4_or_newer"
+        )
     gate = validate_session({"drag_mode":"manual_save_pause", "drag_teach_execute_called":False, "samples":samples,
                              "robot_id":robot_id, "camera_pair_id":camera_pair_id, "stereo_calibration_id":stereo_calibration_id,
                              "rotation_axes_span_deg":{"axis_1":31, "axis_2":31}})
