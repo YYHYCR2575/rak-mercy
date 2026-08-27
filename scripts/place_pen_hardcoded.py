@@ -39,13 +39,15 @@ def connect(port: str) -> Mercury:
     mc = Mercury(port, BAUDRATE)
     time.sleep(0.5)
     state = mc.is_power_on()
-    if state is not True:
+    if not state:
+        print(f"[place] {port}: not on (state={state}), calling power_on()",
+              flush=True)
         mc.power_on()
         time.sleep(1.5)
         state = mc.is_power_on()
-    if state is not True:
+    if not state:
         raise RuntimeError(f"{port}: power_on failed (state={state})")
-    print(f"[place] {port}: arm ready", flush=True)
+    print(f"[place] {port}: arm ready (state={state})", flush=True)
     return mc
 
 

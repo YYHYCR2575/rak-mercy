@@ -49,18 +49,18 @@ def connect(port: str) -> Mercury:
     print(f"[pick] connecting to {port} @ {BAUDRATE}", flush=True)
     mc = Mercury(port, BAUDRATE)
     time.sleep(0.5)
-    # Don't call power_on() unconditionally — Mercury sometimes returns
-    # False from power_on() but is already on. Just check state first.
+    # Mercury.is_power_on() returns int (0/1) NOT Python bool.
+    # Use truthy check `not state` instead of `is not True`.
     state = mc.is_power_on()
-    if state is not True:
-        print(f"[pick] {port}: power_on reported {state}, attempting power_on()",
+    if not state:
+        print(f"[pick] {port}: not on (state={state}), calling power_on()",
               flush=True)
         mc.power_on()
         time.sleep(1.5)
         state = mc.is_power_on()
-    if state is not True:
+    if not state:
         raise RuntimeError(f"{port}: power_on failed (state={state})")
-    print(f"[pick] {port}: arm ready", flush=True)
+    print(f"[pick] {port}: arm ready (state={state})", flush=True)
     return mc
 
 

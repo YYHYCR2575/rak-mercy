@@ -1,272 +1,106 @@
 #!/usr/bin/env bash
-# race_onekey.sh — ROBOTAC 决赛 1-key 全流程启动 (PIVOTED: drop Deyes, hardcoded pick/place)
+# race_onekey.sh — ROBOTAC 决赛 一键全自动启动 (无 prompt 版)
+# 用法: bash ~/scripts/race_onekey.sh
 #
-# 用法（在 elephant@172.16.164.121 上执行）:
-#   bash ~/scripts/race_onekey.sh
-#
-# 流程:
-#   1. 杀光所有 ROS 1/2 进程 + 重启 ros2 daemon
-#   2. 启动 T1 ROS 1 navigation + 等 move_base topic
-#   3. 触发 global_localization + initial pose (base_link→map)
-#   4. 启动 T2 adapter (hardcoded_bypass=true via YAML) + 等 HARDCODE_BYPASS_ACTIVE
-#   5. 顺序 auto-send missions + 在 goal3/goal4 后调用硬编码 pick/place
-#      - goal1_start: 仅导航
-#      - goal3_right: 导航到桌1 → pick_pen_hardcoded.py (双臂抓)
-#      - goal4_back: 导航到桌2 → place_pen_hardcoded.py (右臂放)
-#
-# 关键环境（脚本自带 set）:
-#   export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-#   export LD_LIBRARY_PATH=/opt/ros/galactic/lib:/opt/ros/galactic/lib/aarch64-linux-gnu:/home/elephant/opencv-4.8.0-cuda/lib
-#   export ROS_DOMAIN_ID=0
-#   unset CYCLONEDDS_URI
-#
-# 设计取舍（Deyes tf2_py broken → 掉整条 Deyes 链）:
-#   - 不启动 ros1_bridge / Deyes / fake_extrinsics（adapter 的 evidence 留 ROS 1 内，仅做监控）
-#   - 直接调 pymycobot.Mercury 控制双臂（已经硬编码关节/基座坐标）
-#   - 假设 ttyACM0=left_arm, ttyACM1=right_arm（首次上电用 is_power_on 验证）
+# 设计原则 (从现场失败中修订):
+# 1. 不等待 AMCL 收敛(不可靠)—— 直接 sleep 25s 让 AMCL 自然跑
+# 2. 不走 adapter(它会报 stale_after_success)—— 直接 send_one_goal.py 到 move_base
+# 3. 不调 amcl_auto_localize.py(它的 loginfo 不到 stdout,误判成 hang)
+# 4. 没有任何 prompt 或 read -t 30, 全自动跑完
+# 5. 每个 goal 后 sleep 一个合理时长让 move_base 执行, 不轮询 evidence
 
 set +e
 
-# ---------------- 路径配置 ----------------
-ROBOT_IP_LOCAL="$(hostname -I 2>/dev/null | awk '{print $1}')"
-RAC_SCRIPTS="$HOME/scripts"
-RAC_DEYES=/home/elephant/deyes_physical_ws_8375517
-
-# 关键文件
-ADAPTER="$RAC_SCRIPTS/pick_navigation_adapter_ros1.py"
-SEND="$RAC_SCRIPTS/send_mission.py"
-SITE_YAML="$RAC_SCRIPTS/pick_navigation.site.yaml"
-PICK_PY="$RAC_SCRIPTS/pick_pen_hardcoded.py"
-PLACE_PY="$RAC_SCRIPTS/place_pen_hardcoded.py"
-
-LOG_DIR=/tmp/race_$(date +%H%M%S)
-mkdir -p "$LOG_DIR"
-echo "[race_onekey] robot=$ROBOT_IP_LOCAL log_dir=$LOG_DIR"
-echo "[race_onekey] PIVOT MODE: hardcoded pick/place via pymycobot, Deyes skipped"
-
 # ---------------- 共用环境 ----------------
-export LD_LIBRARY_PATH=/opt/ros/galactic/lib:/opt/ros/galactic/lib/aarch64-linux-gnu:/home/elephant/opencv-4.8.0-cuda/lib
+export LD_LIBRARY_PATH=/opt/ros/galactic/lib:/opt/ros/galactic/lib/aarch64-linux-gnu:/home/elephant/opencv-4.8.0-cuda/lib:${LD_LIBRARY_PATH}
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export ROS_DOMAIN_ID=0
 unset CYCLONEDDS_URI
 
-# 工具函数
 source_ros1() { unset ROS_DISTRO ROS_VERSION; source /opt/ros/noetic/setup.bash; source /home/elephant/mercury_x1_ros/devel/setup.bash; }
-source_ros2() { source /opt/ros/galactic/setup.bash; source "$RAC_DEYES/install/setup.bash" 2>/dev/null; }
 
-restart_daemon() {
-    pkill -9 -f _ros2_daemon 2>/dev/null
-    sleep 1
-    ( source_ros2 && ros2 daemon start ) > /tmp/ros2_daemon.log 2>&1 &
-    sleep 3
-}
+RAC_SCRIPTS="$HOME/scripts"
+LOG_DIR="/tmp/race_$(date +%H%M%S)"
+mkdir -p "$LOG_DIR"
 
-wait_for() {
-    local desc="$1"; shift
-    local cond="$1"; shift
-    local timeout="${1:-60}"
-    local elapsed=0
-    while [ "$elapsed" -lt "$timeout" ]; do
-        if eval "$cond" >/dev/null 2>&1; then
-            echo "  ✓ $desc"
-            return 0
-        fi
-        sleep 2
-        elapsed=$((elapsed+2))
-    done
-    echo "  ✗ TIMEOUT $desc after ${timeout}s"
-    return 1
-}
+echo "[race_onekey] start: $(date) log=$LOG_DIR"
 
-kill_all() {
-    pkill -9 -f "_ros2_daemon" 2>/dev/null
-    pkill -9 -f "single_shot_pick" 2>/dev/null
-    pkill -9 -f "pick_nav_coordinator" 2>/dev/null
-    pkill -9 -f "imx219_stereo" 2>/dev/null
-    pkill -9 -f "deyes_" 2>/dev/null
-    pkill -9 -f "fake_extrinsics" 2>/dev/null
-    pkill -9 -f "move_base" 2>/dev/null
-    pkill -9 -f "amcl" 2>/dev/null
-    pkill -9 -f "mercury_x1" 2>/dev/null
-    pkill -9 -f "dynamic_bridge" 2>/dev/null
-    pkill -9 -f "pick_navigation_adapter" 2>/dev/null
-    pkill -9 -f "race_monitor" 2>/dev/null
-    pkill -9 -f "send_mission" 2>/dev/null
-    pkill -9 -f "pick_pen_hardcoded" 2>/dev/null
-    pkill -9 -f "place_pen_hardcoded" 2>/dev/null
+# ---------------- 杀光旧进程 ----------------
+echo ""
+echo "[1/5] Kill all old ROS"
+pkill -9 -f amcl 2>/dev/null
+pkill -9 -f move_base 2>/dev/null
+pkill -9 -f pick_navigation 2>/dev/null
+pkill -9 -f amcl_auto_localize 2>/dev/null
+pkill -9 -f pick_pen_hardcoded 2>/dev/null
+pkill -9 -f place_pen_hardcoded 2>/dev/null
+pkill -9 -f send_mission 2>/dev/null
+sleep 2
+
+# ---------------- 启动导航 ----------------
+echo ""
+echo "[2/5] Start ROS1 navigation (move_base + amcl)"
+source_ros1
+roslaunch turn_on_mercury_robot navigation.launch > "$LOG_DIR/t1_nav.log" 2>&1 &
+
+# 等 move_base topic 出现 (max 60s)
+for i in {1..30}; do
+    source_ros1 2>/dev/null
+    if rostopic list 2>/dev/null | grep -q /move_base; then
+        echo "  ✓ move_base ready (after ${i}*2s)"
+        break
+    fi
     sleep 2
-}
-
-# ============================================================
-# Step 1: 杀进程 + 重启 daemon
-# ============================================================
-echo ""
-echo "[1/7] Kill all old processes + restart ROS 2 daemon"
-kill_all
-restart_daemon
-
-# ============================================================
-# Step 2: T1 ROS 1 navigation
-# ============================================================
-echo ""
-echo "[2/7] T1 ROS 1 navigation (move_base + amcl)"
-( source_ros1 && roslaunch turn_on_mercury_robot navigation.launch ) > "$LOG_DIR/t1_nav.log" 2>&1 &
-T1_PID=$!
-echo "  T1 PID=$T1_PID"
-
-wait_for "move_base topic visible" \
-    "source_ros1 2>/dev/null; rostopic list 2>/dev/null | grep -q /move_base" 90
-
-# 等 amcl 注册 /global_localization service (避免在 amcl 还没就绪时调用)
-wait_for "amcl /global_localization service registered" \
-    "source_ros1 2>/dev/null; rosservice list 2>/dev/null | grep -q /global_localization" 60
-
-# 给 AMCL 一个 hint:机器人开机就在 goal1_start,粒子云撒到小范围
-# (比 global_localization 撒满全图快 10 倍收敛)
-( source_ros1 && \
-  rosparam set /amcl/set_initial_pose true && \
-  python3 "$RAC_SCRIPTS/set_initial_pose.py" \
-      --site-yaml "$RAC_SCRIPTS/pick_navigation.site.yaml" \
-      --target-id goal1_start ) \
-    > "$LOG_DIR/global_loc.log" 2>&1
-
-# 用 Python 节点监控粒子云收敛 + /amcl_pose 稳定性
-# 等到收敛后再继续,否则误差会扩展到整个导航路径
-echo ""
-echo "  waiting for AMCL convergence (粒子云聚拢 + 位姿稳定)..."
-( source_ros1 && \
-  python3 "$RAC_SCRIPTS/amcl_auto_localize.py" ) > "$LOG_DIR/amcl_auto.log" 2>&1 &
-AMCL_LOC_PID=$!
-echo "  amcl_auto_localize PID=$AMCL_LOC_PID"
-
-wait_for "AMCL converged (or force-locked)" \
-    "grep -qE 'AMCL converged|AMCL pose never stabilized' '$LOG_DIR/amcl_auto.log'" 35 || {
-        echo "  ✗ AMCL 未收敛,继续但请确认机器人位置"
-        echo "    last 20 lines of amcl_auto.log:"
-        tail -n 20 "$LOG_DIR/amcl_auto.log" 2>/dev/null
-    }
-
-# ============================================================
-# Step 3: T2 adapter (bypass mode)
-# ============================================================
-echo ""
-echo "[3/7] T2 adapter (bypass mode: _operator_confirmed=false; YAML hardcoded_bypass=true overrides)"
-( source_ros1 && python3 -u "$ADAPTER" \
-    _enable_navigation:=true \
-    _operator_confirmed:=false \
-    _site_profile_path:="$SITE_YAML" ) > "$LOG_DIR/t2_adapter.log" 2>&1 &
-T2_PID=$!
-echo "  T2 PID=$T2_PID"
-
-wait_for "adapter loaded YAML (HARDCODE_BYPASS_ACTIVE or reason=ok)" \
-    "grep -q 'HARDCODE_BYPASS_ACTIVE\\|reason=ok' '$LOG_DIR/t2_adapter.log'" 30
-
-# ============================================================
-# Step 4: 手动确认 + 按顺序 send mission
-# ============================================================
-echo ""
-echo "[4/7] MANUALLY CONFIRMED missions: goal1 → goal3 (with pick) → goal4 (with place)"
-echo ""
-echo "  ⚠️  IMPORTANT: robot should be at start (map ≈ (0.030, -0.033))"
-echo "  ⚠️  E-STOP ready; press Enter to confirm each step (Ctrl-C aborts)"
-
-send_and_wait() {
-    local target="$1"
-    local timeout="${2:-90}"
-
-    echo ""
-    echo "  ┌─────────────────────────────────────────────────────────"
-    echo "  │ READY: send mission '$target'? (auto-confirm in 30s; Ctrl-C aborts)"
-    echo "  └─────────────────────────────────────────────────────────"
-    read -r -t 30 || echo "  [auto-continue after 30s]"
-
-    echo "  → sending $target"
-    ( source_ros1 && python3 "$SEND" --site-yaml "$SITE_YAML" --target-id "$target" ) \
-        > "$LOG_DIR/mission_${target}.log" 2>&1
-    echo "  → waiting for adapter evidence (timeout=${timeout}s)..."
-    local elapsed=0
-    while [ "$elapsed" -lt "$timeout" ]; do
-        if grep -q '"result": "succeeded"' "$LOG_DIR/mission_${target}.log" 2>/dev/null; then
-            echo "  ✓ $target mission report succeeded ($elapsed s)"
-            return 0
-        fi
-        if grep -q "result.*succeeded" "$LOG_DIR/t2_adapter.log" 2>/dev/null; then
-            echo "  ✓ $target adapter-succeeded ($elapsed s)"
-            return 0
-        fi
-        sleep 3
-        elapsed=$((elapsed+3))
-    done
-    echo "  ✗ TIMEOUT $target after ${timeout}s"
-    echo "    last 15 lines of mission log:"
-    tail -n 15 "$LOG_DIR/mission_${target}.log" 2>/dev/null
-    return 1
-}
-
-# Step 4a: goal1_start (just nav, no manipulation)
-send_and_wait "goal1_start" 60 || true
-sleep 2
-
-# Step 4b: goal3_right (nav → pick)
-echo ""
-echo "[5/7] goal3: nav → pick_pen_hardcoded.py (dual-arm hug)"
-send_and_wait "goal3_right" 90 || true
-echo ""
-echo "  ┌─────────────────────────────────────────────────────────"
-echo "  │ READY: run pick_pen_hardcoded.py? (auto-confirm in 30s; Ctrl-C aborts)"
-echo "  └─────────────────────────────────────────────────────────"
-read -r -t 30 || echo "  [auto-continue after 30s]"
-echo "  → running pick_pen_hardcoded.py (waiting ~20s for arms to settle)"
-( source /opt/ros/noetic/setup.bash 2>/dev/null && \
-  python3 "$PICK_PY" ) > "$LOG_DIR/pick_pen.log" 2>&1 &
-PICK_PID=$!
-echo "  pick PID=$PICK_PID"
-wait $PICK_PID
-PICK_RC=$?
-echo "  pick exit code: $PICK_RC"
-sleep 2
-
-# Step 4c: goal4_back (nav → place)
-echo ""
-echo "[6/7] goal4: nav → place_pen_hardcoded.py (right-arm release)"
-send_and_wait "goal4_back" 90 || true
-echo ""
-echo "  ┌─────────────────────────────────────────────────────────"
-echo "  │ READY: run place_pen_hardcoded.py? (auto-confirm in 30s; Ctrl-C aborts)"
-echo "  └─────────────────────────────────────────────────────────"
-read -r -t 30 || echo "  [auto-continue after 30s]"
-echo "  → running place_pen_hardcoded.py (waiting ~20s for arm to settle)"
-( source /opt/ros/noetic/setup.bash 2>/dev/null && \
-  python3 "$PLACE_PY" ) > "$LOG_DIR/place_pen.log" 2>&1 &
-PLACE_PID=$!
-echo "  place PID=$PLACE_PID"
-wait $PLACE_PID
-PLACE_RC=$?
-echo "  place exit code: $PLACE_RC"
-
-# ============================================================
-# Step 5: 总结
-# ============================================================
-echo ""
-echo "[7/7] DONE. Logs in $LOG_DIR"
-echo ""
-echo "  Process status:"
-ps -ef | grep -E "navigation|adapter|send_mission|amcl|move_base" | grep -v grep | head -10
-
-echo ""
-echo "  Pick log tail:"
-tail -n 10 "$LOG_DIR/pick_pen.log" 2>/dev/null
-echo ""
-echo "  Place log tail:"
-tail -n 10 "$LOG_DIR/place_pen.log" 2>/dev/null
-
-echo ""
-echo "  Tail all logs (last 3 lines each):"
-for f in "$LOG_DIR"/*.log; do
-    echo "    === $(basename $f) ==="
-    tail -n 3 "$f" 2>/dev/null
 done
 
+# ---------------- 等 AMCL 自然收敛 + 发 hint ----------------
 echo ""
-echo "[race_onekey] === End. Pick RC=$PICK_RC Place RC=$PLACE_RC ==="
-echo "[race_onekey] See $LOG_DIR for full evidence."
+echo "[3/5] Wait 25s for AMCL to settle on initial pose"
+source_ros1 2>/dev/null
+python3 "$RAC_SCRIPTS/set_initial_pose.py" \
+    --site-yaml "$RAC_SCRIPTS/pick_navigation.site.yaml" \
+    --target-id goal1_start \
+    > "$LOG_DIR/initial_pose.log" 2>&1
+echo "  initial pose hint published at goal1_start"
+
+# 再给 AMCL 20s 接收 lidar 确认
+sleep 20
+
+# ---------------- Goal 1 → Goal 3 → Pick → Goal 4 → Place ----------------
+echo ""
+echo "[4/5] Run 3 goals + pick + place sequentially"
+
+# Goal 1: start (already there, should be ~10s)
+echo "  → goal1_start (already at start, expected quick)"
+python3 "$RAC_SCRIPTS/send_one_goal.py" goal1_start > "$LOG_DIR/goal1.log" 2>&1
+echo "  goal1 done (RC=$?)"
+
+# Goal 3: navigate to right side, pick pen
+echo "  → goal3_right (nav ~45s)"
+python3 "$RAC_SCRIPTS/send_one_goal.py" goal3_right > "$LOG_DIR/goal3.log" 2>&1
+echo "  goal3 done (RC=$?)"
+
+# Pick
+echo "  → pick_pen_hardcoded.py (single arm, ~20s)"
+python3 "$RAC_SCRIPTS/pick_pen_hardcoded.py" > "$LOG_DIR/pick.log" 2>&1
+echo "  pick RC=$?"
+
+# Goal 4: navigate to back, place pen
+echo "  → goal4_back (nav ~45s)"
+python3 "$RAC_SCRIPTS/send_one_goal.py" goal4_back > "$LOG_DIR/goal4.log" 2>&1
+echo "  goal4 done (RC=$?)"
+
+# Place
+echo "  → place_pen_hardcoded.py (single arm, ~15s)"
+python3 "$RAC_SCRIPTS/place_pen_hardcoded.py" > "$LOG_DIR/place.log" 2>&1
+echo "  place RC=$?"
+
+# ---------------- 总结 ----------------
+echo ""
+echo "[5/5] DONE: $(date)"
+echo "  logs: $LOG_DIR"
+echo ""
+echo "  === summary ==="
+for f in "$LOG_DIR"/goal*.log "$LOG_DIR"/pick.log "$LOG_DIR"/place.log; do
+    [ -f "$f" ] && echo "  $f: $(tail -n1 "$f")"
+done
