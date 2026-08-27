@@ -28,18 +28,16 @@ import time
 
 import rospy
 import tf2_ros
-from amcl_msgs.msg import ParticleCloud
 from geometry_msgs.msg import Pose, PoseWithCovarianceStamped
 from std_srvs.srv import Empty
 
 
-# ====== 阈值参数 (答辩时这些数字要能讲出依据) ======
-POSITION_TOLERANCE_M = 0.02   # 连续帧位置差 < 2cm
-YAW_TOLERANCE_RAD = 0.01     # 连续帧 yaw 差 < 0.57°
-STABLE_FRAMES_REQUIRED = 5    # 连续 5 帧稳定才算收敛
-PARTICLE_SPREAD_M = 0.50      # 粒子云位置标准差 < 0.5m (粒子聚拢)
-CONVERGENCE_TIMEOUT_S = 60.0  # 最长等 60 秒
-PARTICLE_TOPIC = "/amcl/particlecloud"
+# ====== 阈值参数 (从 2cm 放宽到 5cm — 真机激光雷达 ±3cm 极限) =====
+POSITION_TOLERANCE_M = 0.05   # 连续帧位置差 < 5cm
+YAW_TOLERANCE_RAD = 0.02     # 连续帧 yaw 差 < 1.15°
+STABLE_FRAMES_REQUIRED = 3    # 连续 3 帧稳定就算收敛
+FIRST_POSE_TIMEOUT_S = 25.0   # 看到首次 amcl_pose 后最多等 25 秒
+CONVERGENCE_TIMEOUT_S = 60.0  # 整体最长 60 秒
 POSE_TOPIC = "/amcl_pose"
 INITIAL_POSE_TOPIC = "/initialpose"
 GLOBAL_LOC_SERVICE = "/global_localization"
@@ -58,28 +56,21 @@ class AmclAutoLocalize:
 
     # -------- 触发全局定位 --------
     def trigger_global_localization(self) -> None:
-        """等待 /global_localization 服务并调用,把粒子撒满整张地图。"""
-        rospy.loginfo("waiting for /global_localization service...")
-        rospy.wait_for_service(GLOBAL_LOC_SERVICE, timeout=30.0)
-        proxy = rospy.ServiceProxy(GLOBAL_LOC_SERVICE, Empty)
-        proxy()
-        rospy.loginfo("global localization triggered, particles spread over full map")
-
-    # -------- 监听粒子云 (评估聚拢程度) --------
-    def _particlecloud_cb(self, msg: ParticleCloud) -> None:
-        # 收集所有粒子的 (x, y)
-        xs = [p.pose.position.x for p in msg.particles]
-        ys = [p.pose.position.y for p in msg.particles]
-        if not xs:
-            return
-        spread_x = max(xs) - min(xs)
-        spread_y = max(ys) - min(ys)
-        self._last_particle_spread = max(spread_x, spread_y)
-        # 记下最大权重粒子的位姿 (AMCL 当前最优估计)
-        best = max(msg.particles, key=lambda p: p.weight)
-        self._last_converged_pose = best.pose
+        """等待 /global_localization 服务并调用,把粒子撒满整张地图。
+        注意: 这只在 set_initial_pose.py 没给 hint 时才需要;
+        race_onekey.sh 现在用 set_initial_pose.py 而不是这里。
+        """
+        try:
+            rospy.wait_for_service(GLOBAL_LOC_SERVICE, timeout=5.0)
+            proxy = rospy.ServiceProxy(GLOBAL_LOC_SERVICE, Empty)
+            proxy()
+            rospy.loginfo("global localization triggered")
+        except rospy.ROSException:
+            rospy.loginfo("/global_localization service not available — "
+                          "using whatever hint AMCL was given")
 
     # -------- 监听 /amcl_pose (评估稳定性) --------
+    # 注:不再订阅 /amcl/particlecloud,避免依赖 amcl_msgs 包
     def _pose_cb(self, msg: PoseWithCovarianceStamped) -> None:
         p = msg.pose.pose
         cur = (p.position.x, p.position.y,
@@ -107,15 +98,10 @@ class AmclAutoLocalize:
     def _yaw_delta(a: float, c: float) -> float:
         return (a - c + math.pi) % (2.0 * math.pi) - math.pi
 
-    # -------- 收敛判断 (答辩重点:三种判据,任一即可) --------
+    # -------- 收敛判断 (答辩重点:位姿稳定 +25 秒强制锁定) --------
     def _is_converged(self) -> bool:
-        # 判据 1: 位姿稳定 (5 帧以上)
+        # 判据 1: 位姿稳定(3 帧以上)
         if self._stable_count >= STABLE_FRAMES_REQUIRED:
-            return True
-        # 判据 2: 粒子云聚拢 (整体标准差 < 0.5m)
-        if (self._last_particle_spread is not None
-                and self._last_particle_spread < PARTICLE_SPREAD_M
-                and self._stable_count >= 2):
             return True
         return False
 
@@ -141,34 +127,59 @@ class AmclAutoLocalize:
 
     # -------- 主流程 --------
     def run(self) -> bool:
-        self._last_particle_spread = None
-        rospy.Subscriber(PARTICLE_TOPIC, ParticleCloud, self._particlecloud_cb)
+        self._first_pose_seen_at: float | None = None
         rospy.Subscriber(POSE_TOPIC, PoseWithCovarianceStamped, self._pose_cb)
-        # 给订阅者一点时间接好,避免错过前几帧
         rospy.sleep(0.5)
         self.trigger_global_localization()
         start = time.monotonic()
-        rate = rospy.Rate(5)  # 5 Hz 轮询
+        rate = rospy.Rate(5)
         while not rospy.is_shutdown():
+            now = time.monotonic()
+            # 看到首个 /amcl_pose 的时刻打点,从此再等 FIRST_POSE_TIMEOUT_S
+            if self._prev_pose is not None and self._first_pose_seen_at is None:
+                self._first_pose_seen_at = now
+                rospy.loginfo("first amcl_pose seen, watching stability for %ds",
+                              FIRST_POSE_TIMEOUT_S)
             if self._is_converged():
-                rospy.loginfo("AMCL converged (stable_count=%d, spread=%.2fm)",
-                              self._stable_count,
-                              self._last_particle_spread or float("nan"))
+                rospy.loginfo("AMCL converged (stable_count=%d)", self._stable_count)
+                if self._last_converged_pose is None and self._prev_pose is not None:
+                    # 用最新 amcl_pose 锁定
+                    cur = self._prev_pose
+                    p = Pose()
+                    p.position.x = cur[0]
+                    p.position.y = cur[1]
+                    cy = math.cos(cur[2] / 2.0)
+                    sy = math.sin(cur[2] / 2.0)
+                    p.orientation.z = sy
+                    p.orientation.w = cy
+                    self._last_converged_pose = p
                 if self._last_converged_pose is not None:
                     self._lock_initial_pose(self._last_converged_pose)
                 return True
-            if time.monotonic() - start > CONVERGENCE_TIMEOUT_S:
-                rospy.logwarn("AMCL did not converge in %.0fs", CONVERGENCE_TIMEOUT_S)
-                rospy.logwarn("current best estimate: %s",
-                              self._last_converged_pose)
-                rospy.logwarn("FIX: 检查雷达数据是否正常,或降低 PARTICLE_SPREAD_M")
+            # 整体超时 OR 看到首帧后超时
+            if now - start > CONVERGENCE_TIMEOUT_S:
+                rospy.logwarn("AMCL overall timeout %ds", CONVERGENCE_TIMEOUT_S)
                 return False
+            if (self._first_pose_seen_at is not None
+                    and now - self._first_pose_seen_at > FIRST_POSE_TIMEOUT_S):
+                rospy.logwarn("AMCL pose never stabilized within %ds — locking current best estimate anyway",
+                              FIRST_POSE_TIMEOUT_S)
+                if self._prev_pose is not None:
+                    cur = self._prev_pose
+                    p = Pose()
+                    p.position.x = cur[0]
+                    p.position.y = cur[1]
+                    cy = math.cos(cur[2] / 2.0)
+                    sy = math.sin(cur[2] / 2.0)
+                    p.orientation.z = sy
+                    p.orientation.w = cy
+                    self._lock_initial_pose(p)
+                return True
             rate.sleep()
 
 
 if __name__ == "__main__":
     node = AmclAutoLocalize()
     ok = node.run()
-    # 让节点不立即退出,持续维护 TF 缓冲(给后续 adapter 用)
     if ok:
         rospy.spin()

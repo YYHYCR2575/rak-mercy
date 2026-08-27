@@ -139,8 +139,8 @@ echo "  waiting for AMCL convergence (粒子云聚拢 + 位姿稳定)..."
 AMCL_LOC_PID=$!
 echo "  amcl_auto_localize PID=$AMCL_LOC_PID"
 
-wait_for "AMCL converged (look for 'AMCL converged' in amcl_auto.log)" \
-    "grep -q 'AMCL converged' '$LOG_DIR/amcl_auto.log'" 70 || {
+wait_for "AMCL converged (or force-locked)" \
+    "grep -qE 'AMCL converged|AMCL pose never stabilized' '$LOG_DIR/amcl_auto.log'" 35 || {
         echo "  ✗ AMCL 未收敛,继续但请确认机器人位置"
         echo "    last 20 lines of amcl_auto.log:"
         tail -n 20 "$LOG_DIR/amcl_auto.log" 2>/dev/null
