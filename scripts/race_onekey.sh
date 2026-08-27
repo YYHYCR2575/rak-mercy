@@ -121,10 +121,13 @@ wait_for "move_base topic visible" \
 wait_for "amcl /global_localization service registered" \
     "source_ros1 2>/dev/null; rosservice list 2>/dev/null | grep -q /global_localization" 60
 
-# 触发 amcl 全局定位（让粒子撒满整张地图,然后靠雷达扫描匹配收敛）
+# 给 AMCL 一个 hint:机器人开机就在 goal1_start,粒子云撒到小范围
+# (比 global_localization 撒满全图快 10 倍收敛)
 ( source_ros1 && \
   rosparam set /amcl/set_initial_pose true && \
-  rosservice call /global_localization '{}' ) \
+  python3 "$RAC_SCRIPTS/set_initial_pose.py" \
+      --site-yaml "$RAC_SCRIPTS/pick_navigation.site.yaml" \
+      --target-id goal1_start ) \
     > "$LOG_DIR/global_loc.log" 2>&1
 
 # 用 Python 节点监控粒子云收敛 + /amcl_pose 稳定性
